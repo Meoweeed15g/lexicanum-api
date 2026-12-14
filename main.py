@@ -1,56 +1,39 @@
 import os
 import re
 from copy import copy
-from urllib.parse import quote, unquote, urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit
 
-import cloudscraper
 import requests
 from bs4 import BeautifulSoup, NavigableString
-from cloudscraper.exceptions import CaptchaException, CloudflareException
 from flask import Flask, abort, jsonify, make_response, request
 from werkzeug.exceptions import HTTPException
 
+from lexicanum import API_URL, BASE_URL, WikiClient, WikiError
+
 app = Flask(__name__)
-
-scraper = cloudscraper.create_scraper(
-    browser={
-        'browser': 'chrome',
-        'platform': 'windows',
-        'mobile': False
-    }
-)
-
-BASE_URL = "https://wh40k.lexicanum.com"
+scraper = WikiClient()
 
 
-def article_url(title):
-    # Requests normalizes bare dot segments even after URL quoting.
-    if title in ("", ".", ".."):
+def get_page(title):
+    if title in ("", ".", "..") or len(title) > 512:
         abort(make_response(jsonify({"error": "Invalid article title"}), 400))
-    slug = quote(title.replace(" ", "_"), safe="")
-    return f"{BASE_URL}/wiki/{slug}"
-
-
-def fetch_page(url, *, params=None):
-    response = scraper.get(url, params=params, timeout=20, allow_redirects=True)
-    response.raise_for_status()
-    # A redirect without a destination or a no-content response isn't a wiki page.
-    if response.status_code in (204, 205) or 300 <= response.status_code < 400:
-        raise requests.HTTPError("No usable page returned", response=response)
-    return response
+    return scraper.get(title)
 
 
 @app.errorhandler(requests.RequestException)
-@app.errorhandler(CloudflareException)
-@app.errorhandler(CaptchaException)
+@app.errorhandler(WikiError)
 def upstream_error(error):
-    # Requests treats error responses as false, even when a status is available.
-    status = None
+    status = error.status if isinstance(error, WikiError) else None
     if isinstance(error, requests.HTTPError) and error.response is not None:
         status = error.response.status_code
+    if status == 400:
+        return jsonify({"error": "Invalid Lexicanum query"}), 400
     if status == 403:
-        return jsonify({"error": "Lexicanum denied access"}), 403
+        return jsonify({"error": "Lexicanum API denied access; no article data retrieved"}), 403
     if status == 404:
+        if request.endpoint == "get_article":
+            title = request.args.get("title", "").strip()
+            return jsonify({"error": f"Article '{title}' not found"}), 404
         return jsonify({"error": "Lexicanum page not found"}), 404
     if status == 429:
         return jsonify({"error": "Lexicanum rate limit exceeded"}), 429
@@ -59,7 +42,7 @@ def upstream_error(error):
     # ConnectTimeout is also a ConnectionError.
     if isinstance(error, requests.Timeout) or status in (408, 504):
         return jsonify({"error": "Lexicanum request timed out"}), 504
-    if isinstance(error, (requests.ConnectionError, CloudflareException, CaptchaException)):
+    if isinstance(error, requests.ConnectionError):
         return jsonify({"error": "Could not reach Lexicanum"}), 503
     return jsonify({"error": "Unexpected response from Lexicanum"}), 502
 
@@ -83,6 +66,7 @@ def index():
     return jsonify({
         "status": "ok",
         "name": "Lexicanum API",
+        "upstream": API_URL,
         "description": "Warhammer 40K lore search via Lexicanum wiki",
         "endpoints": {
             "/search?q=QUERY": "Search for articles by keyword",
@@ -97,31 +81,12 @@ def search():
     if not query:
         return jsonify({"error": "Missing ?q= parameter"}), 400
 
-    response = fetch_page(
-        f"{BASE_URL}/wiki/Special:Search", params={"search": query, "ns0": "1"}
-    )
-
-    final_url = response.url
-    path = urlsplit(final_url).path
-    slug = unquote(path[len("/wiki/"):]) if path.startswith("/wiki/") else ""
-    if slug and slug.partition("/")[0] != "Special:Search":
-        title = slug.replace("_", " ")
-        return jsonify({
-            "query": query,
-            "redirected_to": title,
-            "results": [{"title": title, "url": final_url}]
-        })
-
-    soup = BeautifulSoup(response.content, "html.parser")
-    results = []
-
-    for item in soup.select(".mw-search-result-heading")[:8]:
-        link = item.find("a", href=True)
-        if link:
-            results.append({
-                "title": link.get_text(strip=True),
-                "url": urljoin(BASE_URL, link["href"])
-            })
+    if len(query) > 512:
+        return jsonify({"error": "Query too long"}), 400
+    results = scraper.search(query)
+    for hit in results:
+        if hit["title"].casefold() == query.replace("_", " ").casefold():
+            return jsonify({"query": query, "redirected_to": hit["title"], "results": [hit]})
 
     return jsonify({
         "query": query,
@@ -279,17 +244,12 @@ def get_article():
     if not title:
         return jsonify({"error": "Missing ?title= parameter"}), 400
 
-    try:
-        response = fetch_page(article_url(title))
-    except requests.HTTPError as error:
-        if error.response is not None and error.response.status_code == 404:
-            return jsonify({"error": f"Article '{title}' not found"}), 404
-        raise
-
+    response = get_page(title)
     soup = BeautifulSoup(response.content, "html.parser")
+    content = soup.select_one(".mw-parser-output") or soup.select_one("#mw-content-text") or soup
     if soup.select_one(".disambig"):
         options = []
-        for link in soup.select("#mw-content-text ul li a")[:12]:
+        for link in content.select("ul li a")[:12]:
             options.append({
                 "text": link.get_text(strip=True),
                 "title": link.get("title", link.get_text(strip=True))
@@ -300,11 +260,7 @@ def get_article():
             "options": options
         })
 
-    content = soup.select_one(".mw-parser-output") or soup.select_one("#mw-content-text")
-    if not content:
-        return jsonify({"error": f"Article '{title}' not found"}), 404
-    h1 = soup.select_one("h1#firstHeading, h1.firstHeading")
-    article_title = h1.get_text(strip=True) if h1 else title
+    article_title = getattr(response, "title", None) or title
 
     for tag in content.select(
         ".toc, .navbox, .editsection, .mw-editsection, .ambox, .catlinks, script, style"
@@ -323,6 +279,7 @@ def get_article():
     return jsonify({
         "title": article_title,
         "url": response.url,
+        "revision": getattr(response, "revision", None),
         "sections": sections,
         "content": text,
         "truncated": truncated,
@@ -335,17 +292,14 @@ def get_article():
 @app.route("/debug")
 def debug():
     title = request.args.get("title", "Horus_Heresy").strip()
-    response = fetch_page(article_url(title))
+    response = get_page(title)
 
     soup = BeautifulSoup(response.content, "html.parser")
     content_div = soup.select_one(".mw-parser-output")
     fallback = False
     if not content_div:
-        content_div = soup.select_one("#mw-content-text")
+        content_div = soup.select_one("#mw-content-text") or soup
         fallback = True
-
-    if not content_div:
-        return jsonify({"error": "No content div found"})
 
     children = []
     for el in list(content_div.children)[:20]:
@@ -362,7 +316,7 @@ def debug():
         "used_fallback": fallback,
         "total_children": sum(1 for el in content_div.children if getattr(el, 'name', None)),
         "first_20_tags": children,
-        "h1": soup.select_one("h1#firstHeading, h1.firstHeading").get_text(strip=True) if soup.select_one("h1#firstHeading, h1.firstHeading") else None
+        "h1": response.title
     })
 
 
